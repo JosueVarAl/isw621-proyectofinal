@@ -8,6 +8,12 @@ const dashboardController = {
     const stats = await dashboardService.getOrganizerDashboard(req.user.id);
     res.json({ success: true, data: stats });
   }),
+
+  // Dashboard general del admin.
+  admin: asyncHandler(async (_req, res) => {
+    const stats = await dashboardService.getAdminDashboard();
+    res.json({ success: true, data: stats });
+  }),
 };
 
 module.exports = dashboardController;

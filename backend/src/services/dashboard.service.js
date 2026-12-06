@@ -6,6 +6,11 @@ const dashboardService = {
   getOrganizerDashboard(organizerId) {
     return dashboardRepository.getOrganizerStats(organizerId);
   },
+
+  // Estadísticas generales para el administrador.
+  getAdminDashboard() {
+    return dashboardRepository.getAdminStats();
+  },
 };
 
 module.exports = dashboardService;

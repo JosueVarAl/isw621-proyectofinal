@@ -1,6 +1,9 @@
 const mongoose = require('mongoose');
+const User = require('../models/User');
 const Event = require('../models/Event');
 const Reservation = require('../models/Reservation');
+const Review = require('../models/Review');
+const Category = require('../models/Category');
 
 // Estadísticas de los dashboards. Todo sale de agregaciones reales en MongoDB,
 // no de números escritos a mano ni de traer colecciones enteras a memoria.
@@ -146,6 +149,66 @@ const dashboardRepository = {
       },
       upcomingEvents,
       reservationsByEvent,
+    };
+  },
+
+  // Dashboard del administrador (RF-09): números generales de toda la plataforma.
+  async getAdminStats() {
+    const [usersByRole, eventsByStatus, reservationsByStatus, categoriesCount, reviewsSummary] =
+      await Promise.all([
+        User.aggregate([{ $group: { _id: '$role', count: { $sum: 1 } } }]),
+        Event.aggregate([
+          {
+            $group: {
+              _id: '$status',
+              count: { $sum: 1 },
+              capacity: { $sum: '$maxCapacity' },
+              available: { $sum: '$availableSpots' },
+            },
+          },
+        ]),
+        Reservation.aggregate([
+          {
+            $group: {
+              _id: '$status',
+              count: { $sum: 1 },
+              spots: { $sum: '$quantity' },
+              revenue: { $sum: '$totalAmount' },
+            },
+          },
+        ]),
+        Category.countDocuments({ isActive: true }),
+        Review.aggregate([
+          {
+            $group: {
+              _id: '$isModerated',
+              count: { $sum: 1 },
+            },
+          },
+        ]),
+      ]);
+
+    // Convierte los resultados agrupados en un objeto fácil de leer para el frontend.
+    return {
+      users: {
+        total: usersByRole.reduce((s, r) => s + r.count, 0),
+        byRole: Object.fromEntries(usersByRole.map((r) => [r._id, r.count])),
+      },
+      events: {
+        total: eventsByStatus.reduce((s, e) => s + e.count, 0),
+        byStatus: Object.fromEntries(eventsByStatus.map((e) => [e._id, e.count])),
+      },
+      reservations: {
+        total: reservationsByStatus.reduce((s, r) => s + r.count, 0),
+        byStatus: Object.fromEntries(
+          reservationsByStatus.map((r) => [r._id, { count: r.count, spots: r.spots, revenue: r.revenue }])
+        ),
+      },
+      activeCategories: categoriesCount,
+      reviews: {
+        visible: reviewsSummary.find((r) => r._id === false)?.count || 0,
+        moderated: reviewsSummary.find((r) => r._id === true)?.count || 0,
+      },
     };
   },
 };

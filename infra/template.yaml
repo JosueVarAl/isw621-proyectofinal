@@ -443,7 +443,6 @@ Resources:
 
   ReportApiStage:
     Type: AWS::ApiGatewayV2::Stage
-    DependsOn: ReportApiLogGroup
     Properties:
       ApiId: !Ref ReportHttpApi
       StageName: !Ref Environment

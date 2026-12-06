@@ -1,0 +1,1008 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  EventHub AWS backend & cloud infrastructure — Free Tier EC2 behind CloudFront HTTPS,
+  private S3 storage (RC-03), standalone Report Lambda + HTTP API (RC-01/RC-02), and
+  EventBridge Scheduler cron job with SQS DLQ (RC-04)
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: EC2(Express)+CloudFront HTTPS + S3(assets/reports) + Lambda+HTTP-API(reports) + EventBridgeScheduler+Lambda+DLQ(cron)
+    must:
+      - all IAM roles and instance profiles must begin with StackName (eventhub-*) for scoped GitHub OIDC deploy role
+      - no secrets in template parameters; runtime secrets live in SSM SecureString under /eventhub/<env>/*
+      - no SSH port 22 ingress; manage and deploy EC2 strictly via SSM
+      - S3 buckets enforce BlockPublicAccess, AES256 encryption, and TLS-only bucket policies
+
+Parameters:
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - prod
+      - staging
+      - dev
+    Description: Deployment environment name
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t2.micro
+    Description: EC2 instance type for the Express.js backend (t3.micro is Free Tier eligible)
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 x86_64 AMI resolved from AWS SSM public parameter
+  CloudFrontPrefixListId:
+    Type: String
+    Default: pl-3b927c52
+    AllowedPattern: "^pl-[a-z0-9]+$"
+    Description: AWS managed prefix list ID for com.amazonaws.global.cloudfront.origin-facing in this region
+  CronScheduleExpression:
+    Type: String
+    Default: "cron(0 23 * * ? *)"
+    Description: EventBridge Scheduler expression for automated daily reports and reminders (default 11:00 PM)
+  CronTimezone:
+    Type: String
+    Default: America/Costa_Rica
+    Description: IANA timezone for EventBridge Scheduler
+
+Conditions:
+  IsUsEast1: !Equals [!Ref "AWS::Region", "us-east-1"]
+
+Resources:
+  # ===========================================================================
+  # 1. Networking (Self-contained lightweight VPC — $0 cost, no NAT Gateway)
+  # ===========================================================================
+  EventHubVPC:
+    Type: AWS::EC2::VPC
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: isolated VPC for Express EC2 host without depending on account default VPC
+        mutable: change-with-constraints
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-igw"
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref EventHubVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref EventHubVPC
+      CidrBlock: 10.20.1.0/24
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-subnet"
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref EventHubVPC
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-rt"
+
+  PublicInternetRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  BackendSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: locks EC2 HTTP port 80 strictly to CloudFront origin-facing prefix list; zero SSH port 22 open (use SSM)
+        must:
+          - never widen ingress to 0.0.0.0/0 or open TCP 22
+        mutable: review-required
+    Properties:
+      GroupDescription: Allow HTTP only from CloudFront managed prefix list; no inbound SSH
+      VpcId: !Ref EventHubVPC
+      SecurityGroupIngress:
+        - Description: HTTP from CloudFront origin-facing edge nodes only
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontPrefixListId
+      SecurityGroupEgress:
+        - Description: Outbound HTTPS, MongoDB Atlas, and DNS
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-backend-sg"
+
+  # ===========================================================================
+  # 2. Storage — Amazon S3 (RC-03: Event Images, Reports & CI/CD Deploy Bundles)
+  # ===========================================================================
+  AssetsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: RC-03 private S3 storage for event images (events/*) and generated reports (reports/*) accessed via presigned URLs
+        must:
+          - keep BlockPublicAccess all true, BucketOwnerEnforced, AES256, Versioning, and Retain policies
+          - keep TLS-only bucket policy denying aws:SecureTransport=false
+        mutable: change-with-constraints
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-assets-${AWS::AccountId}"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - GET
+              - PUT
+              - HEAD
+            AllowedOrigins:
+              - "*"
+            ExposedHeaders:
+              - ETag
+            MaxAge: 3000
+
+  AssetsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enforces encryption in transit on AssetsBucket
+        must:
+          - deny all requests where aws:SecureTransport is false
+    Properties:
+      Bucket: !Ref AssetsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt AssetsBucket.Arn
+              - !Sub "${AssetsBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  DeployBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: stores zipped backend & serverless deployment artifacts uploaded by GitHub Actions CD
+        must:
+          - keep private, encrypted, TLS-only, and auto-expire old zips after 30 days
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-deploy-${AWS::AccountId}"
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireOldDeployArtifacts
+            Status: Enabled
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 3
+
+  DeployBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DeployBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt DeployBucket.Arn
+              - !Sub "${DeployBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ===========================================================================
+  # 3. Standalone Serverless Report Generator + API Gateway HTTP API (RC-01/02)
+  # ===========================================================================
+  ReportLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-report-generator"
+      RetentionInDays: 14
+
+  ReportLambdaRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege execution role for RC-01 standalone report Lambda
+        must:
+          - RoleName starts with StackName (eventhub-*) for GitHub OIDC deploy role
+          - S3 write scoped strictly to AssetsBucket/reports/*
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-report-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "${AWS::StackName}-report-lambda-policy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ScopedCloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt ReportLambdaLogGroup.Arn
+              - Sid: ScopedS3ReportsAccess
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "${AssetsBucket.Arn}/reports/*"
+              - Sid: ScopedSsmRead
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/eventhub/${Environment}/*"
+              - Sid: KmsDecryptForSsm
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.amazonaws.com"
+
+  ReportGeneratorFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ReportLambdaLogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: RC-01 standalone Event Function (On-Demand, arm64) independent of Express backend; generates PDF/CSV reports and stores in S3
+        must:
+          - stay separate from Express backend per rubric RC-01
+        mutable: free-to-tune
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-report-generator"
+      Description: EventHub standalone serverless report generator (RC-01)
+      Runtime: nodejs22.x
+      Architectures:
+        - arm64
+      Handler: index.handler
+      MemorySize: 512
+      Timeout: 30
+      Role: !GetAtt ReportLambdaRole.Arn
+      Environment:
+        Variables:
+          ASSETS_BUCKET: !Ref AssetsBucket
+          ENVIRONMENT: !Ref Environment
+          SSM_PREFIX: !Sub "/eventhub/${Environment}"
+      Code:
+        ZipFile: |
+          const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+          const s3 = new S3Client({});
+
+          exports.handler = async (event) => {
+            const method = event.requestContext?.http?.method || 'GET';
+            const path = event.rawPath || '/';
+
+            if (method === 'GET' && path.endsWith('/health')) {
+              return {
+                statusCode: 200,
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({
+                  status: 'ok',
+                  service: 'eventhub-report-generator',
+                  environment: process.env.ENVIRONMENT,
+                  timestamp: new Date().toISOString()
+                })
+              };
+            }
+
+            const body = event.body ? JSON.parse(event.body) : {};
+            const reportId = `report-${Date.now()}`;
+            const key = `reports/on-demand/${reportId}.csv`;
+            const csv = [
+              'reportId,eventId,generatedAt,source',
+              `${reportId},${body.eventId || 'bootstrap-check'},${new Date().toISOString()},eventhub-report-lambda`
+            ].join('\n');
+
+            await s3.send(new PutObjectCommand({
+              Bucket: process.env.ASSETS_BUCKET,
+              Key: key,
+              Body: csv,
+              ContentType: 'text/csv'
+            }));
+
+            return {
+              statusCode: 201,
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                reportId,
+                bucket: process.env.ASSETS_BUCKET,
+                key,
+                generatedAt: new Date().toISOString()
+              })
+            };
+          };
+
+  ReportApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${AWS::StackName}-report-api"
+      RetentionInDays: 14
+
+  ReportHttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: RC-02 API Gateway HTTP API (~70% lower cost & latency vs REST API) exposing ReportGeneratorFunction
+        must:
+          - POST /reports/generate requires AWS_IAM auth so only Express backend role can invoke it
+    Properties:
+      Name: !Sub "${AWS::StackName}-report-api"
+      Description: HTTP API Gateway exposing EventHub standalone report Lambda (RC-02)
+      ProtocolType: HTTP
+
+  ReportApiIntegration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref ReportHttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt ReportGeneratorFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  ReportApiGenerateRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ReportHttpApi
+      RouteKey: "POST /reports/generate"
+      AuthorizationType: AWS_IAM
+      Target: !Sub "integrations/${ReportApiIntegration}"
+
+  ReportApiHealthRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref ReportHttpApi
+      RouteKey: "GET /health"
+      Target: !Sub "integrations/${ReportApiIntegration}"
+
+  ReportApiStage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref ReportHttpApi
+      StageName: !Ref Environment
+      AutoDeploy: true
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      AccessLogSettings:
+        DestinationArn: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ReportApiLogGroup}"
+        Format: '{"requestId":"$context.requestId","ip":"$context.identity.sourceIp","requestTime":"$context.requestTime","httpMethod":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength"}'
+
+  ReportApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ReportGeneratorFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${ReportHttpApi}/*/*"
+
+  # ===========================================================================
+  # 4. Scheduled Cron Job — EventBridge Scheduler + Lambda + SQS DLQ (RC-04)
+  # ===========================================================================
+  SchedulerDLQ:
+    Type: AWS::SQS::Queue
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Dead-Letter Queue capturing failed EventBridge Scheduler / Cron Lambda invocations for reliability
+        must:
+          - keep SSE-SQS enabled and TLS-only queue policy
+    Properties:
+      QueueName: !Sub "${AWS::StackName}-scheduler-dlq"
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+
+  SchedulerDLQPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref SchedulerDLQ
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt SchedulerDLQ.Arn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  CronLambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-scheduled-jobs"
+      RetentionInDays: 14
+
+  CronLambdaRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: least-privilege execution role for RC-04 automated cron Lambda
+        must:
+          - RoleName starts with StackName (eventhub-*) for GitHub OIDC deploy role
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-cron-lambda-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "${AWS::StackName}-cron-lambda-policy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ScopedCloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt CronLambdaLogGroup.Arn
+              - Sid: ScopedS3ScheduledReports
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "${AssetsBucket.Arn}/reports/*"
+              - Sid: ScopedDlqWrite
+                Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt SchedulerDLQ.Arn
+              - Sid: ScopedSsmRead
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/eventhub/${Environment}/*"
+              - Sid: KmsDecryptForSsm
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.amazonaws.com"
+
+  ScheduledJobsFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: CronLambdaLogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: RC-04 Event Function (On-Demand, arm64) triggered by EventBridge Scheduler for daily reports and event reminders
+        must:
+          - maintain DeadLetterConfig pointing to SchedulerDLQ
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-scheduled-jobs"
+      Description: EventHub automated cron job for daily reports and upcoming event reminders (RC-04)
+      Runtime: nodejs22.x
+      Architectures:
+        - arm64
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 60
+      Role: !GetAtt CronLambdaRole.Arn
+      DeadLetterConfig:
+        TargetArn: !GetAtt SchedulerDLQ.Arn
+      Environment:
+        Variables:
+          ASSETS_BUCKET: !Ref AssetsBucket
+          ENVIRONMENT: !Ref Environment
+          SSM_PREFIX: !Sub "/eventhub/${Environment}"
+      Code:
+        ZipFile: |
+          const { S3Client, PutObjectCommand } = require('@aws-sdk/client-s3');
+          const s3 = new S3Client({});
+
+          exports.handler = async (event) => {
+            const now = new Date();
+            const dateTag = now.toISOString().slice(0, 10);
+            const key = `reports/scheduled/daily-summary-${dateTag}-${now.getTime()}.json`;
+            const payload = {
+              job: 'eventhub-daily-scheduled-report',
+              environment: process.env.ENVIRONMENT,
+              executedAt: now.toISOString(),
+              trigger: event,
+              status: 'bootstrap-active'
+            };
+
+            await s3.send(new PutObjectCommand({
+              Bucket: process.env.ASSETS_BUCKET,
+              Key: key,
+              Body: JSON.stringify(payload, null, 2),
+              ContentType: 'application/json'
+            }));
+
+            console.log(JSON.stringify({ msg: 'Scheduled job executed', bucket: process.env.ASSETS_BUCKET, key }));
+            return payload;
+          };
+
+  SchedulerExecutionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: service role assumed by EventBridge Scheduler with confused-deputy SourceAccount and SourceArn conditions
+        must:
+          - keep aws:SourceAccount and aws:SourceArn conditions in trust policy
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-scheduler-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref "AWS::AccountId"
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${AWS::StackName}-daily-report"
+      Policies:
+        - PolicyName: !Sub "${AWS::StackName}-scheduler-invoke-policy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeScheduledLambdaOnly
+                Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt ScheduledJobsFunction.Arn
+              - Sid: SendFailedSchedulesToDlq
+                Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                Resource: !GetAtt SchedulerDLQ.Arn
+
+  DailyReportSchedule:
+    Type: AWS::Scheduler::Schedule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: RC-04 EventBridge Scheduler preferred over classic rules or always-on cron worker; supports timezone, retries, and DLQ
+        must:
+          - Name must match SchedulerExecutionRole aws:SourceArn condition
+    Properties:
+      Name: !Sub "${AWS::StackName}-daily-report"
+      Description: Automated daily EventHub report and event reminder schedule (RC-04)
+      State: ENABLED
+      ScheduleExpression: !Ref CronScheduleExpression
+      ScheduleExpressionTimezone: !Ref CronTimezone
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt ScheduledJobsFunction.Arn
+        RoleArn: !GetAtt SchedulerExecutionRole.Arn
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 3600
+          MaximumRetryAttempts: 2
+        DeadLetterConfig:
+          Arn: !GetAtt SchedulerDLQ.Arn
+        Input: '{"task":"daily-report-and-reminders"}'
+
+  # ===========================================================================
+  # 5. Express Backend Host — EC2 Free Tier (t3.micro) + SSM + CloudFront HTTPS
+  # ===========================================================================
+  BackendInstanceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: EC2 instance role for keyless SSM management/deploys, scoped S3 access, SSM secret reads, and IAM-signed Report API calls
+        must:
+          - attach AmazonSSMManagedInstanceCore for SSH-less management and CD deploys
+          - scope execute-api:Invoke strictly to ReportHttpApi POST /reports/generate
+    Properties:
+      RoleName: !Sub "${AWS::StackName}-backend-ec2-role"
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub "${AWS::StackName}-backend-app-policy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: S3AssetsAccess
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub "${AssetsBucket.Arn}/events/*"
+                  - !Sub "${AssetsBucket.Arn}/reports/*"
+              - Sid: S3DeployArtifactRead
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                Resource: !Sub "${DeployBucket.Arn}/backend/*"
+              - Sid: SsmAppParametersRead
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/eventhub/${Environment}/*"
+              - Sid: KmsDecryptForSsm
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub "ssm.${AWS::Region}.amazonaws.com"
+              - Sid: InvokeReportHttpApiOnly
+                Effect: Allow
+                Action:
+                  - execute-api:Invoke
+                Resource: !Sub "arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${ReportHttpApi}/${Environment}/POST/reports/generate"
+
+  BackendInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${AWS::StackName}-backend-ec2-profile"
+      Roles:
+        - !Ref BackendInstanceRole
+
+  BackendLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: hardened Free Tier t3.micro launch template with IMDSv2, encrypted gp3 volume, standard CPU credits (no surplus charges), Node 22 + PM2 + Nginx
+        must:
+          - HttpTokens=required (IMDSv2) and CpuCredits=standard to prevent SSRF theft and T3 surplus billing
+          - Nginx validates X-Origin-Verify header to block direct origin bypass
+    Properties:
+      LaunchTemplateName: !Sub "${AWS::StackName}-backend-lt"
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        CreditSpecification:
+          CpuCredits: standard
+        IamInstanceProfile:
+          Arn: !GetAtt BackendInstanceProfile.Arn
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 20
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: true
+            SubnetId: !Ref PublicSubnet
+            Groups:
+              - !Ref BackendSecurityGroup
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euxo pipefail
+
+            dnf update -y
+            dnf install -y nodejs22 nodejs22-npm nginx jq unzip
+            alternatives --set node /usr/bin/node-22 || true
+            npm install -g pm2
+
+            mkdir -p /opt/eventhub/backend
+            chown -R ec2-user:ec2-user /opt/eventhub
+
+            cat <<'EOF' > /opt/eventhub/backend/server.js
+            const http = require('http');
+            const port = process.env.PORT || 3000;
+            const server = http.createServer((req, res) => {
+              res.setHeader('Content-Type', 'application/json');
+              res.setHeader('Cache-Control', 'no-store');
+              if (req.url === '/health') {
+                res.writeHead(200);
+                res.end(JSON.stringify({
+                  status: 'ok',
+                  service: 'eventhub-backend',
+                  stage: 'infra-bootstrap',
+                  timestamp: new Date().toISOString()
+                }));
+                return;
+              }
+              res.writeHead(200);
+              res.end(JSON.stringify({
+                message: 'EventHub AWS backend infrastructure is live and awaiting Express deployment',
+                health: '/health'
+              }));
+            });
+            server.listen(port, '127.0.0.1', () => {
+              console.log('EventHub bootstrap server listening on 127.0.0.1:' + port);
+            });
+            EOF
+            chown ec2-user:ec2-user /opt/eventhub/backend/server.js
+
+            cat <<'NGINXMAIN' > /etc/nginx/nginx.conf
+            user nginx;
+            worker_processes auto;
+            error_log /var/log/nginx/error.log notice;
+            pid /run/nginx.pid;
+
+            events {
+                worker_connections 1024;
+            }
+
+            http {
+                include /etc/nginx/mime.types;
+                default_type application/octet-stream;
+                sendfile on;
+                keepalive_timeout 65;
+                include /etc/nginx/conf.d/*.conf;
+            }
+            NGINXMAIN
+
+            cat <<'NGINX' > /etc/nginx/conf.d/eventhub.conf
+            server {
+                listen 80 default_server;
+                server_name _;
+                client_max_body_size 15m;
+
+                if ($http_x_origin_verify != "${AWS::StackName}-${AWS::AccountId}-cf") {
+                    return 403;
+                }
+
+                location / {
+                    proxy_pass http://127.0.0.1:3000;
+                    proxy_http_version 1.1;
+                    proxy_set_header Upgrade $http_upgrade;
+                    proxy_set_header Connection 'upgrade';
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Real-IP $remote_addr;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                    proxy_set_header X-Forwarded-Proto https;
+                    proxy_cache_bypass $http_upgrade;
+                }
+            }
+            NGINX
+
+            rm -f /etc/nginx/conf.d/default.conf || true
+            nginx -t
+            systemctl enable nginx
+            systemctl restart nginx
+
+            su - ec2-user -c "pm2 start /opt/eventhub/backend/server.js --name eventhub-api && pm2 save"
+            env PATH=$PATH:/usr/bin pm2 startup systemd -u ec2-user --hp /home/ec2-user
+
+  BackendInstance:
+    Type: AWS::EC2::Instance
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: single Free Tier EC2 instance running Express.js API under PM2 + Nginx
+        mutable: change-with-constraints
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref BackendLaunchTemplate
+        Version: !GetAtt BackendLaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-backend"
+        - Key: App
+          Value: EventHub
+        - Key: Environment
+          Value: !Ref Environment
+
+  BackendEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-backend-eip"
+
+  BackendEIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      InstanceId: !Ref BackendInstance
+      AllocationId: !GetAtt BackendEIP.AllocationId
+
+  ApiCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: custom CachePolicy forwarding Authorization header with MaxTTL=1s so CloudFront never strips Bearer JWTs (Managed-CachingDisabled strips Authorization on GET/HEAD)
+        must:
+          - keep Authorization in Headers whitelist
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub "${AWS::StackName}-api-auth-passthrough"
+        Comment: Forward Authorization header with effectively disabled caching for dynamic REST API
+        MinTTL: 0
+        DefaultTTL: 0
+        MaxTTL: 1
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          HeadersConfig:
+            HeaderBehavior: whitelist
+            Headers:
+              - Authorization
+          CookiesConfig:
+            CookieBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: none
+
+  BackendDistribution:
+    Type: AWS::CloudFront::Distribution
+    DependsOn: BackendEIPAssociation
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: provides free TLS/HTTPS endpoint (*.cloudfront.net) in front of EC2 Express API with origin-verify header
+        must:
+          - use ApiCachePolicy + Managed-AllViewerExceptHostHeader (b689b0a8-53d0-40ab-baf2-68738e2966ac) so JWTs, cookies, and query params reach Express
+          - ViewerProtocolPolicy=redirect-to-https
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${AWS::StackName} HTTPS front door for Express.js API"
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: ExpressEC2Origin
+            DomainName: !If
+              - IsUsEast1
+              - !Sub
+                - "ec2-${DashedIp}.compute-1.amazonaws.com"
+                - DashedIp: !Join ["-", !Split [".", !Ref BackendEIP]]
+              - !Sub
+                - "ec2-${DashedIp}.${AWS::Region}.compute.amazonaws.com"
+                - DashedIp: !Join ["-", !Split [".", !Ref BackendEIP]]
+            CustomOriginConfig:
+              HTTPPort: 80
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 30
+            OriginCustomHeaders:
+              - HeaderName: X-Origin-Verify
+                HeaderValue: !Sub "${AWS::StackName}-${AWS::AccountId}-cf"
+        DefaultCacheBehavior:
+          TargetOriginId: ExpressEC2Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - DELETE
+            - GET
+            - HEAD
+            - OPTIONS
+            - PATCH
+            - POST
+            - PUT
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: !Ref ApiCachePolicy
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+
+Outputs:
+  BackendHttpsUrl:
+    Description: Public HTTPS URL for the EventHub Express.js API (via CloudFront)
+    Value: !Sub "https://${BackendDistribution.DomainName}"
+  BackendInstanceId:
+    Description: EC2 Instance ID hosting the Express.js backend (manage via SSM)
+    Value: !Ref BackendInstance
+  BackendElasticIp:
+    Description: Static Elastic IP of the EC2 host (useful for MongoDB Atlas IP allowlisting if needed)
+    Value: !Ref BackendEIP
+  AssetsBucketName:
+    Description: Private S3 bucket for event images and generated reports (RC-03)
+    Value: !Ref AssetsBucket
+  DeployBucketName:
+    Description: Private S3 bucket for CI/CD release bundles
+    Value: !Ref DeployBucket
+  ReportApiEndpoint:
+    Description: API Gateway HTTP API endpoint for standalone report Lambda (RC-01/RC-02)
+    Value: !Sub "https://${ReportHttpApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}"
+  ReportFunctionName:
+    Description: Lambda function name for standalone report generator (RC-01)
+    Value: !Ref ReportGeneratorFunction
+  CronFunctionName:
+    Description: Lambda function name for scheduled cron jobs (RC-04)
+    Value: !Ref ScheduledJobsFunction
+  DailyScheduleName:
+    Description: EventBridge Scheduler name for automated daily cron job (RC-04)
+    Value: !Ref DailyReportSchedule
+  SchedulerDLQUrl:
+    Description: SQS Dead-Letter Queue URL for EventBridge Scheduler failures
+    Value: !Ref SchedulerDLQ
+  SsmParameterPrefix:
+    Description: SSM Parameter Store prefix for runtime secrets (/eventhub/<env>)
+    Value: !Sub "/eventhub/${Environment}"

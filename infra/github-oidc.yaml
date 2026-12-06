@@ -13,16 +13,10 @@ Metadata:
       - scope iam:PassRole and IAM mutations strictly to eventhub-* roles and profiles
 
 Parameters:
-  GitHubOrg:
+  GitHubSubClaimPrefix:
     Type: String
-    Default: JosueVarAl
-    AllowedPattern: "^[a-zA-Z0-9-]+$"
-    Description: GitHub organization or username owning the repository
-  GitHubRepo:
-    Type: String
-    Default: isw621-proyectofinal
-    AllowedPattern: "^[a-zA-Z0-9._-]+$"
-    Description: GitHub repository name
+    Default: "repo:JosueVarAl@133741793/isw621-proyectofinal@1485278560"
+    Description: Exact GitHub OIDC sub_claim_prefix (includes immutable owner/repo IDs)
   StackPrefix:
     Type: String
     Default: eventhub
@@ -72,8 +66,8 @@ Resources:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
               StringLike:
                 token.actions.githubusercontent.com:sub:
-                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:production"
-                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
+                  - !Sub "${GitHubSubClaimPrefix}:environment:production"
+                  - !Sub "${GitHubSubClaimPrefix}:ref:refs/heads/main"
       Policies:
         - PolicyName: !Sub "${StackPrefix}-cd-deploy-policy"
           PolicyDocument:

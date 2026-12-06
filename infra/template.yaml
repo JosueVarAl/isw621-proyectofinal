@@ -607,13 +607,21 @@ Resources:
             return payload;
           };
 
+  EventHubScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: dedicated EventBridge Scheduler group so aws:SourceArn scopes SchedulerExecutionRole strictly to EventHub schedules
+    Properties:
+      Name: !Sub "${AWS::StackName}-schedules"
+
   SchedulerExecutionRole:
     Type: AWS::IAM::Role
     Metadata:
       com.aws.cloudformation.Context:
-        why: service role assumed by EventBridge Scheduler with confused-deputy SourceAccount and SourceArn conditions
+        why: service role assumed by EventBridge Scheduler with confused-deputy SourceAccount and SourceArn conditions targeting schedule-group ARN
         must:
-          - keep aws:SourceAccount and aws:SourceArn conditions in trust policy
+          - keep aws:SourceAccount and aws:SourceArn (schedule-group ARN, not schedule ARN) in trust policy
     Properties:
       RoleName: !Sub "${AWS::StackName}-scheduler-role"
       AssumeRolePolicyDocument:
@@ -626,8 +634,7 @@ Resources:
             Condition:
               StringEquals:
                 aws:SourceAccount: !Ref "AWS::AccountId"
-              ArnLike:
-                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${AWS::StackName}-daily-report"
+                aws:SourceArn: !GetAtt EventHubScheduleGroup.Arn
       Policies:
         - PolicyName: !Sub "${AWS::StackName}-scheduler-invoke-policy"
           PolicyDocument:
@@ -650,9 +657,10 @@ Resources:
       com.aws.cloudformation.Context:
         why: RC-04 EventBridge Scheduler preferred over classic rules or always-on cron worker; supports timezone, retries, and DLQ
         must:
-          - Name must match SchedulerExecutionRole aws:SourceArn condition
+          - GroupName must match EventHubScheduleGroup referenced in SchedulerExecutionRole aws:SourceArn
     Properties:
       Name: !Sub "${AWS::StackName}-daily-report"
+      GroupName: !Ref EventHubScheduleGroup
       Description: Automated daily EventHub report and event reminder schedule (RC-04)
       State: ENABLED
       ScheduleExpression: !Ref CronScheduleExpression

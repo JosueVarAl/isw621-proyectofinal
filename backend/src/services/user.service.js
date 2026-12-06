@@ -9,9 +9,12 @@ const userService = {
     if (query.role) filter.role = query.role;
     if (query.isActive !== undefined) filter.isActive = query.isActive === 'true';
     if (query.search) {
+      // Escapa caracteres especiales como ( o * para que la búsqueda los tome como texto normal
+      // y no rompa la expresión regular.
+      const search = String(query.search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       filter.$or = [
-        { name: { $regex: query.search, $options: 'i' } },
-        { email: { $regex: query.search, $options: 'i' } },
+        { name: { $regex: search, $options: 'i' } },
+        { email: { $regex: search, $options: 'i' } },
       ];
     }
 

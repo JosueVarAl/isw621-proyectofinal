@@ -23,11 +23,10 @@ const userSchema = new mongoose.Schema(
       default: null,
       select: false,
     },
+    // No default: email/password users must not store googleId at all, so the
+    // partial unique index below only applies to real Google accounts.
     googleId: {
       type: String,
-      default: null,
-      sparse: true,
-      unique: true,
     },
     avatarUrl: {
       type: String,
@@ -70,6 +69,11 @@ const userSchema = new mongoose.Schema(
     },
   },
   { timestamps: true }
+);
+
+userSchema.index(
+  { googleId: 1 },
+  { unique: true, partialFilterExpression: { googleId: { $type: 'string' } } }
 );
 
 userSchema.methods.toSafeJSON = function toSafeJSON() {

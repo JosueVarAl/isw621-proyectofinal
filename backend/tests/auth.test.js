@@ -80,6 +80,15 @@ describe('Auth & Security (RF-01, RF-02)', () => {
     expect(afterLogout.status).toBe(401);
   });
 
+  test('allows multiple email/password users (no googleId unique-index collision)', async () => {
+    const first = await request(app).post('/api/auth/register').send(validUser);
+    expect(first.status).toBe(201);
+    const second = await request(app)
+      .post('/api/auth/register')
+      .send({ ...validUser, name: 'Second User', email: 'second@example.com' });
+    expect(second.status).toBe(201);
+  });
+
   test('rejects weak passwords and invalid emails via Zod validation middleware', async () => {
     const res = await request(app)
       .post('/api/auth/register')

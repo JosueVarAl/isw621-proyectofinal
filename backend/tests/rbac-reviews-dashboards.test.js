@@ -3,6 +3,7 @@ const { setupTestDB, clearTestDB, teardownTestDB } = require('./setup');
 const { createApp } = require('../src/app');
 const User = require('../src/models/User');
 const Category = require('../src/models/Category');
+const Event = require('../src/models/Event');
 
 let app;
 
@@ -92,6 +93,18 @@ describe('RBAC, Reviews, Moderation & Dashboards (RF-03, RF-07, RF-08, RF-09)', 
       .set('Authorization', `Bearer ${attendeeWithBooking.token}`)
       .send({ eventId, quantity: 2 });
     expect(booking.status).toBe(201);
+
+    // Reseñar antes de que el evento ocurra no se permite
+    const earlyReview = await request(app)
+      .post('/api/reviews')
+      .set('Authorization', `Bearer ${attendeeWithBooking.token}`)
+      .send({ eventId, rating: 4, comment: 'Reviewing before the event happens' });
+    expect(earlyReview.status).toBe(400);
+    expect(earlyReview.body.error.code).toBe('EVENT_NOT_FINISHED');
+
+    // Simulamos que el evento ya pasó para poder reseñarlo
+    const pastDate = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    await Event.updateOne({ _id: eventId }, { startDate: pastDate, endDate: pastDate });
 
     const reviewRes = await request(app)
       .post('/api/reviews')

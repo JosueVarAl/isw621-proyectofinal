@@ -24,6 +24,12 @@ const reviewService = {
       );
     }
 
+    // Solo se puede calificar un evento que ya terminó (si no tiene fecha de fin, se usa la de inicio).
+    const eventEnd = event.endDate || event.startDate;
+    if (eventEnd > new Date()) {
+      throw new AppError('You can only review an event after it has ended', 400, 'EVENT_NOT_FINISHED');
+    }
+
     let review;
     try {
       review = await reviewRepository.create({

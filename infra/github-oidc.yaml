@@ -1,0 +1,180 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  GitHub Actions OIDC provider and least-privilege deploy role for EventHub —
+  uses short-lived OIDC federation over static IAM access keys in GitHub Secrets
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: one-time CI/CD IAM bootstrap stack consumed by GitHub Actions CD on main
+    must:
+      - restrict OIDC trust policy to JosueVarAl/isw621-proyectofinal production/main only
+      - scope iam:PassRole and IAM mutations strictly to eventhub-* roles and profiles
+
+Parameters:
+  GitHubOrg:
+    Type: String
+    Default: JosueVarAl
+    AllowedPattern: "^[a-zA-Z0-9-]+$"
+    Description: GitHub organization or username owning the repository
+  GitHubRepo:
+    Type: String
+    Default: isw621-proyectofinal
+    AllowedPattern: "^[a-zA-Z0-9._-]+$"
+    Description: GitHub repository name
+  StackPrefix:
+    Type: String
+    Default: eventhub
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: Prefix for EventHub CloudFormation stacks and IAM resources
+
+Resources:
+  GitHubOIDCProvider:
+    Type: AWS::IAM::OIDCProvider
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: enables keyless GitHub Actions auth via STS AssumeRoleWithWebIdentity
+        must:
+          - only one provider per URL allowed per AWS account
+        mutable: must-never-change
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList:
+        - sts.amazonaws.com
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: assumed by GitHub Actions CD workflow on push to main to deploy EventHub infra and app code
+        must:
+          - trust policy must constrain both aud=sts.amazonaws.com and repo/branch or production env sub
+          - iam:PassRole must remain scoped to eventhub-* roles only to prevent privilege escalation
+        mutable: change-with-constraints
+    Properties:
+      RoleName: !Sub "${StackPrefix}-github-deploy-role"
+      Description: Least-privilege deploy role assumed by GitHub Actions for EventHub production CD
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowGitHubActionsProductionMain
+            Effect: Allow
+            Principal:
+              Federated: !Ref GitHubOIDCProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:environment:production"
+                  - !Sub "repo:${GitHubOrg}/${GitHubRepo}:ref:refs/heads/main"
+      Policies:
+        - PolicyName: !Sub "${StackPrefix}-cd-deploy-policy"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CloudFormationEventHubStacks
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateStack
+                  - cloudformation:UpdateStack
+                  - cloudformation:DeleteStack
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
+                  - cloudformation:ListStackResources
+                  - cloudformation:ValidateTemplate
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${StackPrefix}-*/*"
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:aws:transform/*"
+              - Sid: S3EventHubBuckets
+                Effect: Allow
+                Action:
+                  - s3:*
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${StackPrefix}-*"
+                  - !Sub "arn:${AWS::Partition}:s3:::${StackPrefix}-*/*"
+              - Sid: ScopedIAMForEventHubStackResources
+                Effect: Allow
+                Action:
+                  - iam:CreateRole
+                  - iam:DeleteRole
+                  - iam:GetRole
+                  - iam:UpdateRole
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:GetRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:ListRolePolicies
+                  - iam:ListAttachedRolePolicies
+                  - iam:TagRole
+                  - iam:UntagRole
+                  - iam:CreateInstanceProfile
+                  - iam:DeleteInstanceProfile
+                  - iam:GetInstanceProfile
+                  - iam:AddRoleToInstanceProfile
+                  - iam:RemoveRoleFromInstanceProfile
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${StackPrefix}-*"
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/${StackPrefix}-*"
+              - Sid: ScopedPassRoleForEventHubOnly
+                Effect: Allow
+                Action:
+                  - iam:PassRole
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${StackPrefix}-*"
+                Condition:
+                  StringEquals:
+                    iam:PassedToService:
+                      - ec2.amazonaws.com
+                      - lambda.amazonaws.com
+                      - scheduler.amazonaws.com
+              - Sid: LambdaApiGatewaySchedulerSqsLogs
+                Effect: Allow
+                Action:
+                  - lambda:*
+                  - apigateway:*
+                  - scheduler:*
+                  - sqs:*
+                  - logs:*
+                Resource: "*"
+              - Sid: Ec2NetworkingAndCloudFront
+                Effect: Allow
+                Action:
+                  - ec2:*
+                  - cloudfront:*
+                Resource: "*"
+              - Sid: SsmForDeployAndParameters
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                  - ssm:PutParameter
+                  - ssm:SendCommand
+                  - ssm:GetCommandInvocation
+                  - ssm:ListCommandInvocations
+                  - ssm:DescribeInstanceInformation
+                Resource: "*"
+
+Outputs:
+  OIDCProviderArn:
+    Description: ARN of the GitHub Actions OIDC identity provider
+    Value: !Ref GitHubOIDCProvider
+  DeployRoleArn:
+    Description: ARN of the IAM role for GitHub Actions CD (set as AWS_DEPLOY_ROLE_ARN repo variable)
+    Value: !GetAtt GitHubDeployRole.Arn

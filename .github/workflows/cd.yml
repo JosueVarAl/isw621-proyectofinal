@@ -61,6 +61,9 @@ jobs:
 
       - name: Deploy serverless functions (when configured)
         if: steps.check-config.outputs.configured == 'true'
+        env:
+          AWS_STACK_NAME: ${{ vars.AWS_STACK_NAME || 'eventhub-prod' }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
         run: |
           if [ -x "infra/scripts/deploy-serverless.sh" ]; then
             ./infra/scripts/deploy-serverless.sh
@@ -70,9 +73,24 @@ jobs:
 
       - name: Deploy backend to live (when configured)
         if: steps.check-config.outputs.configured == 'true'
+        env:
+          AWS_STACK_NAME: ${{ vars.AWS_STACK_NAME || 'eventhub-prod' }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
         run: |
           if [ -x "infra/scripts/deploy-backend.sh" ]; then
             ./infra/scripts/deploy-backend.sh
           else
             echo "No infra/scripts/deploy-backend.sh yet — skipping."
           fi
+
+      - name: Print live stack outputs
+        if: steps.check-config.outputs.configured == 'true'
+        env:
+          AWS_STACK_NAME: ${{ vars.AWS_STACK_NAME || 'eventhub-prod' }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+        run: |
+          aws cloudformation describe-stacks \
+            --stack-name "$AWS_STACK_NAME" \
+            --region "$AWS_REGION" \
+            --query "Stacks[0].Outputs[].{Key:OutputKey,Value:OutputValue}" \
+            --output table

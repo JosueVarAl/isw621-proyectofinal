@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - develop
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci-check:
+    name: CI Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check for accidentally committed secrets or .env files
+        run: |
+          FOUND=$(git ls-files | grep -E '(^|/)\.env(\..+)?$' | grep -vE '(^|/)\.env\.example$' || true)
+          if [ -n "$FOUND" ]; then
+            echo "ERROR: Committed .env file(s) detected:"
+            echo "$FOUND"
+            exit 1
+          fi
+          echo "No secret .env files tracked in git."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Validate CloudFormation templates (if present)
+        run: |
+          if [ -d "infra" ] && ls infra/*.y*ml >/dev/null 2>&1; then
+            pip install --quiet cfn-lint
+            cfn-lint infra/*.y*ml
+          else
+            echo "No CloudFormation templates in infra/ yet — skipping."
+          fi
+
+      - name: Backend lint & tests (if present)
+        run: |
+          if [ -f "backend/package.json" ]; then
+            cd backend
+            npm ci
+            npm run lint --if-present
+            npm test --if-present
+          else
+            echo "No backend/package.json yet — skipping."
+          fi
+
+      - name: Serverless checks & tests (if present)
+        run: |
+          if [ -d "serverless" ]; then
+            for pkg in serverless/*/package.json; do
+              [ -f "$pkg" ] || continue
+              dir=$(dirname "$pkg")
+              echo "Testing $dir..."
+              (cd "$dir" && npm ci && npm test --if-present)
+            done
+          else
+            echo "No serverless/ directory yet — skipping."
+          fi
+
+      - name: Frontend build check (if present)
+        run: |
+          if [ -f "frontend/package.json" ]; then
+            cd frontend
+            npm ci
+            npm run lint --if-present
+            npm run build --if-present
+          else
+            echo "No frontend/package.json yet — skipping."
+          fi

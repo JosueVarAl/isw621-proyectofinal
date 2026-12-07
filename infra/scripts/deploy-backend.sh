@@ -56,7 +56,10 @@ COMMAND_ID=$(aws ssm send-command \
     \"ENVEOF\",
     \"chown ec2-user:ec2-user /opt/eventhub/releases/${COMMIT_SHA}/.env.infra\",
     \"ln -sfn /opt/eventhub/releases/${COMMIT_SHA} /opt/eventhub/current\",
-    \"su - ec2-user -c 'cd /opt/eventhub/current && (pm2 reload eventhub-api --update-env || pm2 start npm --name eventhub-api -- start) && pm2 save'\"
+    \"su - ec2-user -c 'pm2 delete eventhub-api || true'\",
+    \"su - ec2-user -c 'cd /opt/eventhub/current && pm2 start /opt/eventhub/current/src/server.js --name eventhub-api --cwd /opt/eventhub/current --update-env && pm2 save'\",
+    \"for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do curl -sf http://127.0.0.1:3000/health | grep -q production && break; sleep 1; done\",
+    \"curl -sf http://127.0.0.1:3000/health | grep -q production\"
   ]" \
   --query "Command.CommandId" \
   --output text)
@@ -65,7 +68,7 @@ echo "Waiting for SSM command ${COMMAND_ID}..."
 aws ssm wait command-executed \
   --region "$AWS_REGION" \
   --command-id "$COMMAND_ID" \
-  --instance-id "$INSTANCE_ID"
+  --instance-id "$INSTANCE_ID" || true
 
 STATUS=$(aws ssm get-command-invocation \
   --region "$AWS_REGION" \
@@ -75,4 +78,12 @@ STATUS=$(aws ssm get-command-invocation \
   --output text)
 
 echo "SSM deployment finished with status: ${STATUS}"
-[ "$STATUS" = "Success" ]
+if [ "$STATUS" != "Success" ]; then
+  aws ssm get-command-invocation \
+    --region "$AWS_REGION" \
+    --command-id "$COMMAND_ID" \
+    --instance-id "$INSTANCE_ID" \
+    --query "{StdOut:StandardOutputContent,StdErr:StandardErrorContent}" \
+    --output text || true
+  exit 1
+fi
